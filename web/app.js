@@ -2169,41 +2169,51 @@ async function createInvoice() {
   const oneValidRecord = records.length === 1 && !records[0].policy_number_error;
   if (oneValidRecord) {
     const sourceId = records[0].source_id;
+    const existingResults = [];
     for (const batch of batches) {
       const current = state.records.find((entry) => entry.source_id === sourceId);
       const busy =
         current && DONE.has(current[batch.kind.key + "_status"]) ? "Updating…" : "Creating…";
-      await actOnPolicy(
+      const result = await actOnPolicy(
         sourceId, batch.kind.operation, rowInvoiceButton(sourceId), busy,
-        batch.kind.key === "bill" ? vendorChoices : {}
+        batch.kind.key === "bill" ? vendorChoices : {},
+        true
       );
+      if (result) existingResults.push(result);
     }
+    await confirmExistingUpdates(existingResults, "invoiceButton", "Send Invoice", vendorChoices);
     return;
   }
 
+  const existingResults = [];
   for (const batch of batches) {
     const duplicateIds = batch.ids.filter((id) =>
       records.some((record) => record.source_id === id && record.policy_number_error)
     );
     if (duplicateIds.length) {
-      await processBatch(batch.kind.operation, duplicateIds, "invoiceButton", {
+      const duplicateResults = await processBatch(batch.kind.operation, duplicateIds, "invoiceButton", {
         noun: duplicateIds.length + " duplicate polic" + (duplicateIds.length === 1 ? "y" : "ies"),
         label: "Policy validation",
         skipResolution: true,
+        promptExisting: false,
       });
+      existingResults.push(...(duplicateResults || []));
     }
 
     const otherIds = hasSendable ? batch.ids.filter((id) =>
       records.some((record) => record.source_id === id && !record.policy_number_error)
     ) : [];
     if (!otherIds.length) continue;
-    await processBatch(batch.kind.operation, otherIds, "invoiceButton", {
+    const batchResults = await processBatch(batch.kind.operation, otherIds, "invoiceButton", {
       noun: otherIds.length + " " + batch.kind.label.toLowerCase()
         + (otherIds.length === 1 ? "" : "s"),
       label: "Send Invoice",
       vendorChoices: batch.kind.key === "bill" ? vendorChoices : {},
+      promptExisting: false,
     });
+    existingResults.push(...(batchResults || []));
   }
+  await confirmExistingUpdates(existingResults, "invoiceButton", "Send Invoice", vendorChoices);
 }
 
 async function saveRow(record) {
@@ -3904,7 +3914,7 @@ function runQueued(task) {
 
 /** Send or update a single policy's customer, without touching the checkboxes.
     Clicking the row button is itself the confirmation - no popup on top of it. */
-async function actOnPolicy(sourceId, operation, button, label = "", vendorChoices = {}) {
+async function actOnPolicy(sourceId, operation, button, label = "", vendorChoices = {}, deferExistingPrompt = false) {
   const doneLooking = startLookup(button, 1);
   try {
     const resolution = await customerResolutions([sourceId]);
@@ -3931,7 +3941,8 @@ async function actOnPolicy(sourceId, operation, button, label = "", vendorChoice
   // every time some other row finishes, and the button goes with it.
   markRow(sourceId, waiting ? "queued" : "sending", operation, busyLabel);
 
-  await runQueued(async () => {
+  let batchResults = [];
+  return await runQueued(async () => {
     markRow(sourceId, "sending", operation, busyLabel);
     if (button) button.innerHTML = `<span class="spinner-sm"></span>${busyLabel}`;
     // One row still takes several seconds against QuickBooks, and its steps are
@@ -3959,12 +3970,14 @@ async function actOnPolicy(sourceId, operation, button, label = "", vendorChoice
       clearRow(sourceId);
       renderAll();   // rebuilds the row, so the button above no longer exists
       const result = (payload.results || [])[0];
+      batchResults = result || null;
       if (result) toast(`${result.label}: ${result.message}`, result.status === "failed");
       if (
         result?.status === "already_exists" &&
         ["premium_invoice", "commission_invoice", "fees_invoice", "create_bill"].includes(operation)
       ) {
-        const update = await askExistingUpdate(result);
+        if (deferExistingPrompt) return result;
+        const update = (await chooseExistingUpdates([result])).length > 0;
         if (update) {
           const updated = await api(
             "/api/process",
@@ -4254,30 +4267,78 @@ function stopWatchingProgress() {
   state.sendingOperation = "";
 }
 
-/** Ask about existing invoices/bills only after the rest of the batch ends. */
-async function askExistingUpdate(result) {
-  return ask({
-    title: "Existing QuickBooks transaction",
-    sub: result.label || "This policy",
-    detail: `${result.message}\n\nUpdate this transaction now?`,
-    note: "Choose No to leave it unchanged. Other records have already finished.",
-    ok: "Update",
-    cancel: "Leave unchanged",
-    tone: "ask",
+/** Collect all existing transactions in one checklist after processing ends. */
+function chooseExistingUpdates(results) {
+  if (!results.length) return Promise.resolve([]);
+  const dialog = $("askDialog");
+  const body = $("askBody");
+  $("askTitle").textContent = "Existing QuickBooks transactions";
+  $("askSub").textContent = `${results.length} transaction${results.length === 1 ? "" : "s"} already exist`;
+  $("askNote").textContent = "Select the transactions to update. Unchecked transactions will be left unchanged.";
+  const icon = $("askIcon");
+  icon.className = "ask-icon ask";
+  icon.textContent = "?";
+  body.replaceChildren();
+  body.className = "ask-body existing-update-list";
+  body.hidden = false;
+  for (const result of results) {
+    const label = document.createElement("label");
+    label.className = "existing-update-item";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = true;
+    checkbox.dataset.sourceId = result.source_id;
+    checkbox.dataset.operation = result.operation || "";
+    const text = div("existing-update-text");
+    text.append(
+      div("existing-update-title", result.label || "Policy"),
+      div("existing-update-detail", result.message || "Already exists in QuickBooks")
+    );
+    label.append(checkbox, text);
+    body.append(label);
+  }
+  const okButton = $("askOk");
+  const cancelButton = $("askCancel");
+  okButton.textContent = "Update selected";
+  cancelButton.textContent = "Leave unchanged";
+  cancelButton.hidden = false;
+  return new Promise((resolve) => {
+    const finish = (answer) => {
+      okButton.removeEventListener("click", yes);
+      cancelButton.removeEventListener("click", no);
+      dialog.removeEventListener("close", closed);
+      if (dialog.open) dialog.close();
+      resolve(answer ? [...body.querySelectorAll("input:checked")].map((input) => input.dataset.sourceId) : []);
+    };
+    const yes = () => finish(true);
+    const no = () => finish(false);
+    const closed = () => { if (!dialog.open) finish(false); };
+    okButton.addEventListener("click", yes);
+    cancelButton.addEventListener("click", no);
+    dialog.addEventListener("close", closed);
+    dialog.showModal();
+    okButton.focus();
   });
 }
 
-async function confirmExistingUpdates(results, operation, buttonId, label, vendorChoices) {
-  if (!["premium_invoice", "commission_invoice", "fees_invoice", "create_bill"].includes(operation)) return;
-  const existing = results.filter((result) => result.status === "already_exists");
+async function confirmExistingUpdates(results, buttonId, label, vendorChoices) {
+  const existing = results.filter((result) =>
+    result.status === "already_exists" &&
+    ["premium_invoice", "commission_invoice", "fees_invoice", "create_bill"].includes(result.operation)
+  );
   if (!existing.length) return;
-  let accepted = 0;
+  const selected = new Set(await chooseExistingUpdates(existing));
+  if (!selected.size) return;
+  const groups = new Map();
   for (const result of existing) {
-    const update = await askExistingUpdate(result);
-    if (!update) continue;
-    accepted += 1;
-    await processBatch(operation, [result.source_id], buttonId, {
-      noun: "1 existing transaction",
+    if (!selected.has(result.source_id)) continue;
+    const operation = result.operation;
+    if (!groups.has(operation)) groups.set(operation, []);
+    groups.get(operation).push(result.source_id);
+  }
+  for (const [operation, ids] of groups) {
+    await processBatch(operation, ids, buttonId, {
+      noun: `${ids.length} existing transaction${ids.length === 1 ? "" : "s"}`,
       label,
       clear: false,
       skipResolution: true,
@@ -4285,7 +4346,7 @@ async function confirmExistingUpdates(results, operation, buttonId, label, vendo
       updateExisting: true,
     });
   }
-  if (accepted) toast(`${accepted} existing transaction${accepted === 1 ? " was" : "s were"} updated.`);
+  toast(`${selected.size} existing transaction${selected.size === 1 ? " was" : "s were"} updated.`);
 }
 
 /** Send one batch of rows for one operation, with the bulk button as progress. */
@@ -4293,38 +4354,41 @@ async function processBatch(
   operation,
   ids,
   buttonId,
-  { noun, label, clear = false, skipResolution = false, vendorChoices = {}, updateExisting = false } = {}
+  { noun, label, clear = false, skipResolution = false, vendorChoices = {}, updateExisting = false, promptExisting = true } = {}
 ) {
   if (!ids.length) return;
   const batch = ids.slice(0, MAX_SELECTION);   // the server refuses more anyway
   if (!skipResolution) {
+    const resolvedResults = [];
     const doneLooking = startLookup($(buttonId), batch.length);
     try {
       const resolution = await customerResolutions(batch);
       doneLooking();
       const resolved = resolution.resolved_ids || [];
       if (resolved.length) {
-        await processBatch(operation, resolved, buttonId, {
+        resolvedResults.push(...((await processBatch(operation, resolved, buttonId, {
           noun: `${resolved.length} resolved polic${resolved.length === 1 ? "y" : "ies"}`,
           label,
           clear,
           skipResolution: true,
           vendorChoices,
           updateExisting,
-        });
+          promptExisting,
+        })) || []));
       }
       const ambiguous = resolution.ambiguous || [];
       if (ambiguous.length) {
         const newlyResolved = await chooseQuickBooksCustomers(ambiguous);
         if (newlyResolved.length) {
-          await processBatch(operation, newlyResolved, buttonId, {
+          resolvedResults.push(...((await processBatch(operation, newlyResolved, buttonId, {
             noun: `${newlyResolved.length} selected polic${newlyResolved.length === 1 ? "y" : "ies"}`,
             label,
             clear,
             skipResolution: true,
             vendorChoices,
             updateExisting,
-          });
+            promptExisting,
+          })) || []));
         }
       }
       if ((resolution.unknown_ids || []).length) {
@@ -4334,10 +4398,11 @@ async function processBatch(
       doneLooking();
       toast(error.message, true);
     }
-    return;
+    return resolvedResults;
   }
   const button = $(buttonId);
   const what = noun || `${batch.length} polic${batch.length === 1 ? "y" : "ies"}`;
+  let batchResults = [];
   setBusy(button, queueDepth > 0 ? "Queued…" : `Working on ${what}…`);
   // Badged before joining the queue, not after: a batch waiting behind another
   // send would otherwise show nothing at all until its turn came round.
@@ -4345,7 +4410,7 @@ async function processBatch(
   state.queued = new Set(batch);
   renderTable();
 
-  await runQueued(async () => {
+  return await runQueued(async () => {
     button.innerHTML = `<span class="spinner-sm"></span>Working on ${what}…`;
     watchProgress(button, what);
     try {
@@ -4366,6 +4431,7 @@ async function processBatch(
       state.records = payload.records || state.records;
       state.activity = payload.activity || state.activity;
       const results = payload.results || [];
+      batchResults = results;
       const good = results.filter((result) => DONE.has(result.status)).length;
       const bad = results.length - good;
       // Finished rows stop being selected, so the next batch is a fresh pick.
@@ -4373,8 +4439,8 @@ async function processBatch(
       renderAll();
       toast(bad ? `${good} done · ${bad} need attention` : `${what} finished.`, bad > 0);
       await warnIfSheetUnwritable();
-      if (!updateExisting) {
-        await confirmExistingUpdates(results, operation, buttonId, label, vendorChoices);
+      if (promptExisting && !updateExisting) {
+        await confirmExistingUpdates(results, buttonId, label, vendorChoices);
       }
       if (bad) goto("history");
     } catch (error) {
@@ -4388,6 +4454,7 @@ async function processBatch(
       // Rows the batch has just taken off the current filter stay a moment
       // longer, so the result of the work can be read before they go.
       holdThenDrop(batch);
+      return batchResults;
     }
   });
 }
