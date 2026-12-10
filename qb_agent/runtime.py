@@ -930,6 +930,7 @@ class Runtime:
         source_ids: list[str],
         operation: Operation = Operation.CREATE_INVOICE,
         vendor_choices: dict[str, str] | None = None,
+        update_existing: bool = False,
     ) -> list[dict[str, object]]:
         # Wait out a sheet refresh, but never queue behind another batch: if
         # QuickBooks has stopped answering - a crash dialog waiting for someone
@@ -1017,7 +1018,7 @@ class Runtime:
                     report(result)
                 processed = (
                     self.processor.process_many(
-                        work, operation, report, vendor_choices or {}
+                        work, operation, report, vendor_choices or {}, update_existing
                     )
                     if work else []
                 )

@@ -345,6 +345,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             str(source_id): str(list_id)
             for source_id, list_id in vendor_choices.items()
         }
+        update_existing = bool(payload.get("update_existing", False))
         runtime = self.server.runtime
         company = runtime.config.company.display_name
         shared_activity(
@@ -360,7 +361,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         progress_watcher.start()
         try:
             results = runtime.process(
-                [str(value) for value in ids], operation, cleaned_vendor_choices
+                [str(value) for value in ids], operation, cleaned_vendor_choices,
+                update_existing,
             )
         finally:
             stop_progress.set()

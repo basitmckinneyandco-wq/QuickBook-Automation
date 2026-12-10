@@ -346,6 +346,7 @@ class Processor:
         operation: Operation = Operation.CREATE_INVOICE,
         on_result=None,
         vendor_choices: dict[str, str] | None = None,
+        update_existing: bool = True,
     ) -> list[ProcessingResult]:
         """Work through the records, reporting each one as it finishes.
 
@@ -414,7 +415,9 @@ class Processor:
 
         # Step 2: work through the rest over a QuickBooks session.
         if pending:
-            self._run_batch(pending, results, operation, announce, vendor_choices or {})
+            self._run_batch(
+                pending, results, operation, announce, vendor_choices or {}, update_existing
+            )
 
         return [results[record.source_id] for record in records if record.source_id in results]
 
@@ -467,6 +470,7 @@ class Processor:
         operation: Operation = Operation.CREATE_INVOICE,
         announce=None,
         vendor_choices: dict[str, str] | None = None,
+        update_existing: bool = True,
     ) -> None:
         """Process the batch over one session, reopening it if QuickBooks drops us.
 
@@ -498,6 +502,7 @@ class Processor:
                             result = self._process_one(
                                 gateway, record, operation,
                                 (vendor_choices or {}).get(record.source_id, ""),
+                            update_existing,
                             )
                         except Exception as exc:
                             # A malformed or unavailable individual row must
@@ -523,6 +528,7 @@ class Processor:
                             result = self._process_one(
                                 gateway, record, operation,
                                 (vendor_choices or {}).get(record.source_id, ""),
+                                update_existing,
                             )
                         if _is_busy_error(result):
                             # The transaction itself can be held by another
@@ -584,11 +590,12 @@ class Processor:
         record: WorkRecord,
         operation: Operation = Operation.CREATE_INVOICE,
         selected_vendor_id: str = "",
+        update_existing: bool = True,
     ) -> ProcessingResult:
         steps: list[str] = []
         try:
             if operation is Operation.CREATE_BILL:
-                return self._create_bill(gateway, record, steps, selected_vendor_id)
+                return self._create_bill(gateway, record, steps, selected_vendor_id, update_existing)
 
             # 1. The corporation / account name becomes the customer.
             mapped = bool(record.mapped_customer_list_id)
@@ -725,7 +732,8 @@ class Processor:
                     steps=list(steps),
                 )
                 return self._policy_invoice(
-                    gateway, record, target, steps, operation.invoice_kind, customer.list_id
+                    gateway, record, target, steps, operation.invoice_kind, customer.list_id,
+                    update_existing,
                 )
 
             if operation is Operation.CREATE_CUSTOMER or record.action is Action.CUSTOMER_ONLY:
@@ -788,6 +796,7 @@ class Processor:
     def _policy_invoice(
         self, gateway, record: WorkRecord, target, steps: list[str], kind: str,
         parent_customer_list_id: str = "",
+        update_existing: bool = True,
     ) -> ProcessingResult:
         """Raise one kind of invoice against the policy's job.
 
@@ -843,6 +852,20 @@ class Processor:
                     "no invoice was moved or updated. Refresh and try again."
                 )
         if existing is not None:
+            if not update_existing:
+                steps.append(
+                    f"{spec['label']} invoice already exists on '{target.full_name}'; "
+                    "no update was applied."
+                )
+                return self._save(
+                    record,
+                    "already_exists",
+                    f"{spec['label']} invoice already exists; update was not applied.",
+                    steps=steps,
+                    invoice_txn_id=existing.txn_id,
+                    invoice_ref_number=existing.ref_number,
+                    operation=spec["operation"],
+                )
             # Sending again is how an edited row is corrected, so the existing
             # invoice is brought up to date rather than left as it was.
             invoice, notes = gateway.update_policy_invoice(
@@ -891,7 +914,8 @@ class Processor:
         )
 
     def _create_bill(
-        self, gateway, record: WorkRecord, steps: list[str], selected_vendor_id: str = ""
+        self, gateway, record: WorkRecord, steps: list[str], selected_vendor_id: str = "",
+        update_existing: bool = False,
     ) -> ProcessingResult:
         """Create a carrier bill using QuickBooks' verified customer/job."""
         try:
@@ -990,6 +1014,22 @@ class Processor:
                 record.invoice_date.isoformat() if record.invoice_date else "",
             )
             if existing is not None:
+                if not update_existing:
+                    steps.append(
+                        f"Bill {existing.ref_number} already exists for vendor "
+                        f"'{vendor.full_name}'; no update was applied."
+                    )
+                    return self._save(
+                        record,
+                        "already_exists",
+                        "This carrier bill already exists in QuickBooks; update was not applied.",
+                        steps=steps,
+                        customer_list_id=customer_id,
+                        job_list_id=job_id,
+                        invoice_txn_id=existing.txn_id,
+                        invoice_ref_number=existing.ref_number,
+                        operation=Operation.CREATE_BILL,
+                    )
                 if existing.job_list_id != job_id:
                     raise QuickBooksError(
                         f"A bill with this policy number and Effective Date already exists "

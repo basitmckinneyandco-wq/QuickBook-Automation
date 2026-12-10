@@ -4224,12 +4224,42 @@ function stopWatchingProgress() {
   state.sendingOperation = "";
 }
 
+/** Ask about existing invoices/bills only after the rest of the batch ends. */
+async function confirmExistingUpdates(results, operation, buttonId, label, vendorChoices) {
+  if (!["premium_invoice", "commission_invoice", "fees_invoice", "create_bill"].includes(operation)) return;
+  const existing = results.filter((result) => result.status === "already_exists");
+  if (!existing.length) return;
+  let accepted = 0;
+  for (const result of existing) {
+    const update = await ask({
+      title: "Existing QuickBooks transaction",
+      sub: result.label || "This policy",
+      detail: `${result.message}\n\nUpdate this transaction now?`,
+      note: "Choose No to leave it unchanged. Other batch records have already finished.",
+      ok: "Update",
+      cancel: "Leave unchanged",
+      tone: "ask",
+    });
+    if (!update) continue;
+    accepted += 1;
+    await processBatch(operation, [result.source_id], buttonId, {
+      noun: "1 existing transaction",
+      label,
+      clear: false,
+      skipResolution: true,
+      vendorChoices,
+      updateExisting: true,
+    });
+  }
+  if (accepted) toast(`${accepted} existing transaction${accepted === 1 ? " was" : "s were"} updated.`);
+}
+
 /** Send one batch of rows for one operation, with the bulk button as progress. */
 async function processBatch(
   operation,
   ids,
   buttonId,
-  { noun, label, clear = false, skipResolution = false, vendorChoices = {} } = {}
+  { noun, label, clear = false, skipResolution = false, vendorChoices = {}, updateExisting = false } = {}
 ) {
   if (!ids.length) return;
   const batch = ids.slice(0, MAX_SELECTION);   // the server refuses more anyway
@@ -4246,6 +4276,7 @@ async function processBatch(
           clear,
           skipResolution: true,
           vendorChoices,
+          updateExisting,
         });
       }
       const ambiguous = resolution.ambiguous || [];
@@ -4258,6 +4289,7 @@ async function processBatch(
             clear,
             skipResolution: true,
             vendorChoices,
+            updateExisting,
           });
         }
       }
@@ -4289,7 +4321,7 @@ async function processBatch(
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            ids: batch, operation,
+            ids: batch, operation, update_existing: updateExisting,
             vendor_choices: Object.fromEntries(
               batch.filter((id) => vendorChoices[id]).map((id) => [id, vendorChoices[id]])
             ),
@@ -4307,6 +4339,9 @@ async function processBatch(
       renderAll();
       toast(bad ? `${good} done · ${bad} need attention` : `${what} finished.`, bad > 0);
       await warnIfSheetUnwritable();
+      if (!updateExisting) {
+        await confirmExistingUpdates(results, operation, buttonId, label, vendorChoices);
+      }
       if (bad) goto("history");
     } catch (error) {
       await recoverFromSendFailure(error);
