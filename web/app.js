@@ -3960,6 +3960,36 @@ async function actOnPolicy(sourceId, operation, button, label = "", vendorChoice
       renderAll();   // rebuilds the row, so the button above no longer exists
       const result = (payload.results || [])[0];
       if (result) toast(`${result.label}: ${result.message}`, result.status === "failed");
+      if (
+        result?.status === "already_exists" &&
+        ["premium_invoice", "commission_invoice", "fees_invoice", "create_bill"].includes(operation)
+      ) {
+        const update = await askExistingUpdate(result);
+        if (update) {
+          const updated = await api(
+            "/api/process",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ids: [sourceId],
+                operation,
+                update_existing: true,
+                vendor_choices: vendorChoices[sourceId]
+                  ? { [sourceId]: vendorChoices[sourceId] } : {},
+              }),
+            },
+            SEND_TIMEOUT_MS
+          );
+          state.records = updated.records || state.records;
+          state.activity = updated.activity || state.activity;
+          renderAll();
+          const updateResult = (updated.results || [])[0];
+          if (updateResult) {
+            toast(`${updateResult.label}: ${updateResult.message}`, updateResult.status === "failed");
+          }
+        }
+      }
       warnIfSheetUnwritable();
       // Its new status may well have taken it off the current filter. Let it be
       // seen first.
@@ -4225,21 +4255,25 @@ function stopWatchingProgress() {
 }
 
 /** Ask about existing invoices/bills only after the rest of the batch ends. */
+async function askExistingUpdate(result) {
+  return ask({
+    title: "Existing QuickBooks transaction",
+    sub: result.label || "This policy",
+    detail: `${result.message}\n\nUpdate this transaction now?`,
+    note: "Choose No to leave it unchanged. Other records have already finished.",
+    ok: "Update",
+    cancel: "Leave unchanged",
+    tone: "ask",
+  });
+}
+
 async function confirmExistingUpdates(results, operation, buttonId, label, vendorChoices) {
   if (!["premium_invoice", "commission_invoice", "fees_invoice", "create_bill"].includes(operation)) return;
   const existing = results.filter((result) => result.status === "already_exists");
   if (!existing.length) return;
   let accepted = 0;
   for (const result of existing) {
-    const update = await ask({
-      title: "Existing QuickBooks transaction",
-      sub: result.label || "This policy",
-      detail: `${result.message}\n\nUpdate this transaction now?`,
-      note: "Choose No to leave it unchanged. Other batch records have already finished.",
-      ok: "Update",
-      cancel: "Leave unchanged",
-      tone: "ask",
-    });
+    const update = await askExistingUpdate(result);
     if (!update) continue;
     accepted += 1;
     await processBatch(operation, [result.source_id], buttonId, {
